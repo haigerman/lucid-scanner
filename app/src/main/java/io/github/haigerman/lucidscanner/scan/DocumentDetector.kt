@@ -41,13 +41,16 @@ enum class Sighting {
     FOUND,
 }
 
-class Detection(val sighting: Sighting, val quad: Quad?)
+/** [whiteness]: gefunden im Weiß-Kanal (siehe [Luma]) statt in der reinen Helligkeit. */
+class Detection(val sighting: Sighting, val quad: Quad?, val whiteness: Boolean = false)
 
 /**
  * Findet ein helles Blatt auf dunklerem Untergrund.
  *
  * Ablauf: glätten → Schwelle nach Otsu → größte helle Fläche → konvexe Hülle → auf vier Ecken
- * reduzieren → Kanten als Geraden an den Umriss anpassen und schneiden. Arbeitet auf einem
+ * reduzieren → Kanten als Geraden an den Umriss anpassen und schneiden → jede Kante an den
+ * stärksten Helligkeitssprung quer zur Kante schieben (die Schwelle allein legt die Kante zu
+ * weit nach innen, sobald das Papier zum Rand hin etwas dunkler ist). Arbeitet auf einem
  * kleinen Helligkeitsbild (ca. 240–480 Pixel Kantenlänge) und braucht keine Android-Klassen.
  */
 object DocumentDetector {
@@ -57,6 +60,34 @@ object DocumentDetector {
 
     /** Mindestanteil des Blatts an der Bildfläche. */
     private const val MIN_AREA = 0.07f
+
+    /** Kleinster Helligkeitssprung, der als Blattkante gilt (0..255). */
+    private const val MIN_EDGE_DROP = 12.0
+
+    /**
+     * Sucht das Blatt zuerst im Weiß-Kanal ([white]: hell und farblos), dann in der Helligkeit
+     * ([lum]). Der Weiß-Kanal trennt weißes Papier sicher von hellem Holz, dessen Helligkeit dem
+     * Papier oft sehr nahe kommt; die Helligkeit fängt farbiges Papier auf grauem Grund auf.
+     */
+    fun detectBest(white: IntArray, lum: IntArray, w: Int, h: Int): Detection {
+        val byWhite = detect(white, w, h)
+        if (byWhite.sighting == Sighting.FOUND) return Detection(Sighting.FOUND, byWhite.quad, whiteness = true)
+        val byLum = detect(lum, w, h)
+        if (byLum.sighting == Sighting.FOUND) return byLum
+        return if (byWhite.sighting == Sighting.PARTIAL) byWhite else byLum
+    }
+
+    /**
+     * Legt die Kanten eines schon gefundenen Blatts genau auf den Helligkeitssprung – gedacht für
+     * ein größeres Bild als das, in dem das Blatt gefunden wurde.
+     */
+    fun refine(img: IntArray, w: Int, h: Int, quad: Quad): Quad {
+        val threshold = otsu(blur(img, w, h), w * h) ?: return quad
+        val px = quad.corners.map { doubleArrayOf(it.x.toDouble() * w, it.y.toDouble() * h) }
+        val sharp = refineEdges(img, w, h, px, threshold)
+        fun pt(i: Int) = Pt((sharp[i][0] / w).toFloat().coerceIn(0f, 1f), (sharp[i][1] / h).toFloat().coerceIn(0f, 1f))
+        return Quad(pt(0), pt(1), pt(2), pt(3))
+    }
 
     fun detect(lum: IntArray, w: Int, h: Int): Detection {
         require(lum.size >= w * h)
@@ -140,7 +171,152 @@ object DocumentDetector {
             if (angle < 50 || angle > 130) return miss
             if (a[0] < -1 || a[1] < -1 || a[0] > w + 1 || a[1] > h + 1) return Detection(Sighting.PARTIAL, null)
         }
-        return Detection(Sighting.FOUND, order(quad, w, h))
+        return Detection(Sighting.FOUND, order(refineEdges(lum, w, h, quad, threshold), w, h))
+    }
+
+    // ------------------------------------------------------------------ Kanten genau setzen
+
+    /**
+     * Schiebt jede Kante auf den stärksten Sprung von hell (innen) nach dunkel (außen).
+     *
+     * Entlang jeder Kante werden Profile quer zur Kante gelesen. Ein Sprung zählt nur, wenn es
+     * dahinter dunkel bleibt – so wird eine Textzeile nahe am Rand nicht für die Kante gehalten.
+     * Durch die gefundenen Punkte wird je Kante eine Gerade gelegt (Ausreißer verworfen), die
+     * Ecken sind ihre Schnittpunkte. Lässt sich eine Kante nicht sicher bestimmen, bleibt sie, wie sie war.
+     */
+    private fun refineEdges(img: IntArray, w: Int, h: Int, quad: List<DoubleArray>, threshold: Int): List<DoubleArray> {
+        val cx = quad.sumOf { it[0] } / 4
+        val cy = quad.sumOf { it[1] } / 4
+        val reach = max(4.0, 0.035 * min(w, h))
+        val step = 0.5
+        val steps = (2 * reach / step).toInt()
+        val win = 3 // Fensterbreite in Schritten (1,5 Pixel)
+        val profile = DoubleArray(steps + 1)
+        val lines = arrayOfNulls<DoubleArray>(4)
+
+        for (i in 0 until 4) {
+            val a = quad[i]
+            val b = quad[(i + 1) % 4]
+            val len = hypot(b[0] - a[0], b[1] - a[1])
+            if (len < 8) return quad
+            val ux = (b[0] - a[0]) / len
+            val uy = (b[1] - a[1]) / len
+            var nx = uy
+            var ny = -ux
+            if (((a[0] + b[0]) / 2 - cx) * nx + ((a[1] + b[1]) / 2 - cy) * ny < 0) { nx = -nx; ny = -ny }
+
+            val samples = (len / 2).toInt().coerceIn(12, 80)
+            val xs = DoubleArray(samples)
+            val ys = DoubleArray(samples)
+            var found = 0
+            for (k in 0 until samples) {
+                val t = 0.1 + 0.8 * (k + 0.5) / samples
+                val px = a[0] + (b[0] - a[0]) * t
+                val py = a[1] + (b[1] - a[1]) * t
+                for (j in 0..steps) {
+                    val s = -reach + j * step
+                    profile[j] = sample(img, w, h, px + s * nx, py + s * ny)
+                }
+                fun drop(j: Int) = profile[j - win] - profile[j + win]
+                var bestJ = -1
+                var best = MIN_EDGE_DROP
+                for (j in win * 3 until steps - win * 3) {
+                    val d = drop(j)
+                    if (d <= best) continue
+                    // innen hell, und außen bleibt es dunkel (keine Textzeile, hinter der wieder Papier kommt)
+                    var inside = 0.0
+                    for (q in j - win * 3..j - win) inside += profile[q]
+                    inside /= win * 2 + 1
+                    var outsideMax = 0.0
+                    var q = j + win
+                    while (q + win <= steps) {
+                        var m = 0.0
+                        for (r in q until q + win) m += profile[r]
+                        outsideMax = max(outsideMax, m / win)
+                        q++
+                    }
+                    if (outsideMax > inside - 0.5 * d) continue
+                    best = d
+                    bestJ = j
+                }
+                if (bestJ < 0) continue
+                // Lage zwischen den Abtastpunkten genauer bestimmen (Parabel durch drei Werte)
+                val d0 = drop(bestJ - 1)
+                val d1 = drop(bestJ)
+                val d2 = drop(bestJ + 1)
+                val den = d0 - 2 * d1 + d2
+                val offset = if (abs(den) > 1e-9) (0.5 * (d0 - d2) / den).coerceIn(-0.5, 0.5) else 0.0
+                val s = -reach + (bestJ + offset) * step
+                xs[found] = px + s * nx
+                ys[found] = py + s * ny
+                found++
+            }
+            lines[i] = robustLine(xs, ys, found)
+        }
+
+        val out = ArrayList<DoubleArray>(4)
+        for (i in 0 until 4) {
+            val l1 = lines[(i + 3) % 4] ?: lineThrough(quad[(i + 3) % 4], quad[i])
+            val l2 = lines[i] ?: lineThrough(quad[i], quad[(i + 1) % 4])
+            val p = intersect(l1, l2) ?: return quad
+            // weiter als die Suchweite darf sich keine Ecke bewegen – sonst lieber die alte Lage
+            if (hypot(p[0] - quad[i][0], p[1] - quad[i][1]) > 2.5 * reach) return quad
+            out += p
+        }
+        return out
+    }
+
+    /** Gerade durch [n] Punkte, Ausreißer verworfen; null bei zu wenigen Punkten. Ergebnis wie in [refine]: Punkt + Richtung. */
+    private fun robustLine(xs: DoubleArray, ys: DoubleArray, n: Int): DoubleArray? {
+        if (n < 8) return null
+        var keep = BooleanArray(n) { true }
+        var line = fitLine(xs, ys, keep) ?: return null
+        repeat(2) {
+            val res = DoubleArray(n) { abs((xs[it] - line[0]) * line[3] - (ys[it] - line[1]) * line[2]) }
+            val median = res.sorted()[n / 2]
+            val limit = max(0.75, 2.5 * median)
+            val next = BooleanArray(n) { res[it] <= limit }
+            if (next.count { it } < 6) return line
+            keep = next
+            line = fitLine(xs, ys, keep) ?: return line
+        }
+        return line
+    }
+
+    private fun fitLine(xs: DoubleArray, ys: DoubleArray, keep: BooleanArray): DoubleArray? {
+        var cnt = 0
+        var sx = 0.0; var sy = 0.0; var sxx = 0.0; var syy = 0.0; var sxy = 0.0
+        for (i in keep.indices) {
+            if (!keep[i]) continue
+            val x = xs[i]
+            val y = ys[i]
+            cnt++; sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y
+        }
+        if (cnt < 2) return null
+        val mx = sx / cnt
+        val my = sy / cnt
+        val theta = 0.5 * atan2(2 * (sxy / cnt - mx * my), (sxx / cnt - mx * mx) - (syy / cnt - my * my))
+        return doubleArrayOf(mx, my, cos(theta), sin(theta))
+    }
+
+    private fun lineThrough(a: DoubleArray, b: DoubleArray): DoubleArray {
+        val len = max(1e-9, hypot(b[0] - a[0], b[1] - a[1]))
+        return doubleArrayOf(a[0], a[1], (b[0] - a[0]) / len, (b[1] - a[1]) / len)
+    }
+
+    /** Bilinear gelesener Wert an (x, y); Pixel i hat seine Mitte bei i + 0,5. */
+    private fun sample(img: IntArray, w: Int, h: Int, x: Double, y: Double): Double {
+        val fx = (x - 0.5).coerceIn(0.0, w - 1.0)
+        val fy = (y - 0.5).coerceIn(0.0, h - 1.0)
+        val x0 = fx.toInt()
+        val y0 = fy.toInt()
+        val x1 = min(w - 1, x0 + 1)
+        val y1 = min(h - 1, y0 + 1)
+        val wx = fx - x0
+        val wy = fy - y0
+        val top = img[y0 * w + x0] * (1 - wx) + img[y0 * w + x1] * wx
+        val bottom = img[y1 * w + x0] * (1 - wx) + img[y1 * w + x1] * wx
+        return top * (1 - wy) + bottom * wy
     }
 
     // ------------------------------------------------------------------ Seiten-Fingerabdruck

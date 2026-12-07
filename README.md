@@ -86,6 +86,8 @@ der Scan bleibt in der Kontrollansicht.
 | `cloud/OpenCloudClient.kt` | WebDAV: persönlichen Bereich finden, Ordner auflisten und anlegen, hochladen |
 | `data/Settings.kt`, `data/ScanRepository.kt` | Einstellungen und der laufende Scan |
 
+Die Blatterkennung sucht das Papier nicht nur nach Helligkeit, sondern auch nach „Weiße“ (hell und farblos) – so hebt sich weißes Papier auch von hellem Holz oder beigen Tischen ab. Danach werden die vier Kanten an der Stelle des stärksten Hell-Dunkel-Übergangs nachgeschärft, damit nichts vom Blatt abgeschnitten wird.
+
 Blatterkennung, Entzerrung und PDF sind selbst geschrieben – die App braucht weder Google-Dienste
 noch OpenCV. Mindestens Android 8.0 (API 26), Ziel-API 36.
 

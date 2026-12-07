@@ -76,6 +76,8 @@ class ScanCamera(private val context: Context) {
     private var camera: Camera? = null
     private var imageCapture: ImageCapture? = null
     private var yPlane = ByteArray(0)
+    private var uPlane = ByteArray(0)
+    private var vPlane = ByteArray(0)
     private var lastQuad: Quad? = null
     private var lastSignature: FloatArray? = null
 
@@ -166,18 +168,20 @@ class ScanCamera(private val context: Context) {
 
     private fun analyze(image: ImageProxy) {
         try {
-            val plane = image.planes[0]
-            val buffer = plane.buffer
-            val size = buffer.remaining()
-            if (yPlane.size < size) yPlane = ByteArray(size)
-            buffer.get(yPlane, 0, size)
+            val yPlaneInfo = image.planes[0]
+            val uPlaneInfo = image.planes[1]
+            val vPlaneInfo = image.planes[2]
+            yPlane = copy(yPlaneInfo.buffer, yPlane)
+            uPlane = copy(uPlaneInfo.buffer, uPlane)
+            vPlane = copy(vPlaneInfo.buffer, vPlane)
             val crop = image.cropRect
-            val luma = Luma.fromYPlane(
-                yPlane, plane.rowStride, plane.pixelStride,
+            val (luma, white) = Luma.fromYuv(
+                yPlane, yPlaneInfo.rowStride, yPlaneInfo.pixelStride,
+                uPlane, vPlane, uPlaneInfo.rowStride, uPlaneInfo.pixelStride,
                 crop.left, crop.top, crop.width(), crop.height(),
                 image.imageInfo.rotationDegrees, 320,
             )
-            val detection = DocumentDetector.detect(luma.lum, luma.width, luma.height)
+            val detection = DocumentDetector.detectBest(white.lum, luma.lum, luma.width, luma.height)
             val quad = detection.quad
             val signature = quad?.let { DocumentDetector.signature(luma.lum, luma.width, luma.height, it) }
             lastQuad = quad
@@ -191,6 +195,14 @@ class ScanCamera(private val context: Context) {
         } finally {
             image.close()
         }
+    }
+
+    /** Kopiert eine Bildebene; der Puffer wird nur vergrößert, wenn nötig. */
+    private fun copy(buffer: java.nio.ByteBuffer, into: ByteArray): ByteArray {
+        val size = buffer.remaining()
+        val out = if (into.size >= size) into else ByteArray(size)
+        buffer.get(out, 0, size)
+        return out
     }
 
     private fun takePicture(hint: Quad?, signature: FloatArray?, manual: Boolean = false) {

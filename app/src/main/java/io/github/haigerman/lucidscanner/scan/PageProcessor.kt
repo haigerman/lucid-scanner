@@ -21,7 +21,11 @@ object PageProcessor {
     /** Längste Kante einer fertigen Seite in Pixeln (A4 mit gut 230 dpi). */
     private const val MAX_PAGE_SIDE = 2700
     private const val JPEG_QUALITY = 85
-    private const val EDGE_INSET = 0.006f
+    /** Auflösung, in der die Blattkanten genau gesetzt werden. */
+    private const val REFINE_SIDE = 1400
+
+    /** Die Ecken rücken um so viel nach innen, dass kein dunkler Saum vom Untergrund bleibt (A4: gut 0,3 mm). */
+    private const val EDGE_INSET = 0.0015f
 
     /**
      * @param jpeg     Foto, wie es die Kamera liefert
@@ -81,17 +85,29 @@ object PageProcessor {
         return upright
     }
 
-    /** Sucht das Blatt im Foto selbst – genauer als die Ecken aus der kleinen Vorschau. */
+    /**
+     * Sucht das Blatt im Foto selbst – genauer als die Ecken aus der kleinen Vorschau: erst grob in
+     * einer kleinen Fassung, dann werden die Kanten in einer größeren genau gesetzt.
+     */
     private fun findSheet(bitmap: Bitmap): Quad? {
-        val scale = 480f / max(bitmap.width, bitmap.height)
+        val (lum, white) = channels(bitmap, 480)
+        val found = DocumentDetector.detectBest(white.lum, lum.lum, lum.width, lum.height)
+        val quad = found.quad ?: return null
+        val (bigLum, bigWhite) = channels(bitmap, REFINE_SIDE)
+        val img = if (found.whiteness) bigWhite else bigLum
+        return DocumentDetector.refine(img.lum, img.width, img.height, quad)
+    }
+
+    /** Helligkeit und Weiß-Kanal des Fotos, verkleinert auf höchstens [maxSide] Pixel. */
+    private fun channels(bitmap: Bitmap, maxSide: Int): Pair<LumaImage, LumaImage> {
+        val scale = min(1f, maxSide.toFloat() / max(bitmap.width, bitmap.height))
         val w = max(16, (bitmap.width * scale).roundToInt())
         val h = max(16, (bitmap.height * scale).roundToInt())
-        val small = Bitmap.createScaledBitmap(bitmap, w, h, true)
+        val small = if (w == bitmap.width && h == bitmap.height) bitmap else Bitmap.createScaledBitmap(bitmap, w, h, true)
         val px = IntArray(w * h)
         small.getPixels(px, 0, w, 0, 0, w, h)
         if (small !== bitmap) small.recycle()
-        val luma = Luma.fromArgb(px, w, h)
-        return DocumentDetector.detect(luma.lum, w, h).quad
+        return Luma.fromArgb(px, w, h) to Luma.whitenessFromArgb(px, w, h)
     }
 
     private fun warp(src: Bitmap, quad: Quad): Bitmap {

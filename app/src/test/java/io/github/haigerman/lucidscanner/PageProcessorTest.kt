@@ -93,6 +93,42 @@ class PageProcessorTest {
         assertEquals(0.27f, quad.tl.y, 0.02f)
     }
 
+    @Test fun nothingIsCutOffOnLightWood() {
+        // Auf dem Blatt ist ein Rahmen 3 % innerhalb jeder Kante gedruckt. Liegt er im Ergebnis
+        // nahe 3 %, wurde weder abgeschnitten noch Holz mitgenommen.
+        val out = tmp.newFile("wood.jpg")
+        PageProcessor.process(javaClass.getResourceAsStream("/photo-wood-rot90.jpg")!!.readBytes(), 90, null, null, null, true, false, out)
+        val page = BitmapFactory.decodeFile(out.path)
+        File("build/test-output").mkdirs()
+        out.copyTo(File("build/test-output/page-wood.jpg"), overwrite = true)
+        assertEquals(1.4142f, page.height.toFloat() / page.width, 0.01f)
+        fun dark(x: Int, y: Int) = page.getPixel(x, y).let { (Color.red(it) + Color.green(it) + Color.blue(it)) / 3 < 110 }
+        fun firstDark(from: Int, to: Int, at: (Int) -> Boolean): Int {
+            val dir = if (to > from) 1 else -1
+            var i = from
+            while (i != to) { if (at(i)) return i; i += dir }
+            return -1
+        }
+        val w = page.width
+        val h = page.height
+        for (f in listOf(0.3f, 0.5f, 0.7f)) {
+            val y = (h * f).toInt()
+            val x = (w * f).toInt()
+            val left = firstDark(0, w / 4) { dark(it, y) } / w.toFloat()
+            val right = (w - 1 - firstDark(w - 1, w * 3 / 4) { dark(it, y) }) / w.toFloat()
+            val top = firstDark(0, h / 4) { dark(x, it) } / h.toFloat()
+            val bottom = (h - 1 - firstDark(h - 1, h * 3 / 4) { dark(x, it) }) / h.toFloat()
+            for ((name, v) in listOf("links" to left, "rechts" to right, "oben" to top, "unten" to bottom)) {
+                assertTrue("Rahmen $name bei $v statt 0,03 (bei $f)", v in 0.022f..0.036f)
+            }
+        }
+        // kein Holz am Rand: farblos und hell
+        for ((x, y) in listOf(2 to h / 2, w - 3 to h / 2, w / 2 to 2, w / 2 to h - 3)) {
+            val c = page.getPixel(x, y)
+            assertTrue("Rand bei ($x, $y) sieht nach Holz aus: ${Integer.toHexString(c)}", Color.red(c) - Color.blue(c) < 30 && Color.green(c) > 150)
+        }
+    }
+
     @Test fun dinRatioIsSnapped() {
         assertEquals(0.7071f, PageProcessor.pageRatio(0.74f), 0.001f)
         assertEquals(1.4142f, PageProcessor.pageRatio(1.38f), 0.001f)
